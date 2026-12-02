@@ -1,10 +1,72 @@
 import datetime
 import gc
 import locale
+import os
+from urllib.parse import urlparse
 
 import requests
 
 from kgs_customs_table import KGS_CUSTOMS_TABLE
+
+# Encar отвечает не-JSON (блокирует) на запросы с некорейских IP, в том числе
+# с Heroku (США). Поэтому все запросы к Encar идут через корейский прокси из
+# переменной окружения KR_PROXY_URL (http://user:pass@host:port).
+#
+# Прокси меняет IP на каждый запрос, и часть корейских IP Encar тоже блокирует
+# (HTML-страница с meta refresh и HTTP 404), а отдельные узлы рвут TLS. И то и
+# другое повторяем через прокси — следующий запрос выйдет с другого IP. После
+# ENCAR_PROXY_ATTEMPTS неудач — запрос напрямую, чтобы мёртвый прокси не ронял
+# расчёты (при мёртвом прокси это до 3 × 5 с ожидания соединения).
+ENCAR_PROXY_ATTEMPTS = 3
+ENCAR_PROXY_CONNECT_TIMEOUT = 5
+
+
+def _is_encar_block_page(response):
+    """Настоящие ответы API — JSON или пустой 404 (снятое объявление).
+    Блокировка по IP — HTML-страница или 403/429."""
+    content_type = response.headers.get("Content-Type", "")
+    return "text/html" in content_type or response.status_code in (403, 429)
+
+
+def encar_get(url, headers, timeout=15):
+    """GET к Encar через KR-прокси (с повтором на новом IP), иначе напрямую."""
+    target = urlparse(url)
+    target = f"{target.netloc}{target.path}"  # без query: там может быть госномер
+    proxy_url = os.getenv("KR_PROXY_URL")
+
+    if proxy_url:
+        proxies = {"http": proxy_url, "https": proxy_url}
+        for attempt in range(1, ENCAR_PROXY_ATTEMPTS + 1):
+            try:
+                response = requests.get(
+                    url,
+                    headers=headers,
+                    timeout=(ENCAR_PROXY_CONNECT_TIMEOUT, timeout),
+                    proxies=proxies,
+                )
+            except requests.RequestException as e:
+                # Только имя исключения: в тексте может оказаться адрес прокси.
+                print(
+                    f"Encar: KR-прокси не ответил ({type(e).__name__}), "
+                    f"попытка {attempt}/{ENCAR_PROXY_ATTEMPTS} ({target})"
+                )
+                continue
+
+            if not _is_encar_block_page(response):
+                print(f"Encar: HTTP {response.status_code} через KR-прокси ({target})")
+                return response
+
+            print(
+                f"Encar: IP прокси заблокирован (HTTP {response.status_code}), "
+                f"попытка {attempt}/{ENCAR_PROXY_ATTEMPTS} ({target})"
+            )
+    else:
+        print("Encar: KR_PROXY_URL не задан, запрос напрямую")
+
+    response = requests.get(url, headers=headers, timeout=timeout)
+    print(f"Encar: HTTP {response.status_code} напрямую ({target})")
+    return response
+
 
 # Каталог характеристик Encar. Отдаёт мощность (mxPwrPs) по кодам модели из
 # карточки автомобиля. ВНИМАНИЕ: ответ в кодировке cp949 (EUC-KR), не UTF-8.
@@ -77,7 +139,7 @@ def get_car_power_from_encar(manufacturer_cd, model_cd, form_year, grade_cd):
     }
 
     try:
-        response = requests.get(url, headers=headers, timeout=10)
+        response = encar_get(url, headers, timeout=10)
         response.raise_for_status()
 
         # Ответ приходит в cp949 (EUC-KR); без явной кодировки .json() падает

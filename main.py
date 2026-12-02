@@ -540,4 +540,7 @@ if __name__ == "__main__":
     run_in_thread(get_nbk_currency_rates)
     run_in_thread(get_currency_rates)
     # Основной поток выполняет бот
-    bot.polling(none_stop=True)
+    # infinity_polling перезапускает опрос после сетевых ошибок Telegram.
+    # polling(none_stop=True) их пробрасывал: воркер падал (7 раз за сутки),
+    # и вместе с ним терялся выбор страны у всех пользователей.
+    bot.infinity_polling(timeout=20, long_polling_timeout=20)

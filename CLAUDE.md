@@ -110,8 +110,23 @@ or a commercial rate in the millions.
 
 `customs_ru.calculate_customs_ru()` computes сбор / пошлина / акциз / НДС and
 delegates the recycling fee to `util_table_ru.get_util_fee_ru()`. There is no
-network call: calcus.ru rate-limits aggressively (429) and pan-auto.ru was a
-second point of failure - both were removed on 2026-08-26.
+network call: the external calculator (calcus.ru) rate-limited aggressively (429)
+and was removed on 2026-08-26.
+
+#### Encar requests go through a Korean proxy
+
+Encar returns non-JSON (an IP block) to requests from Heroku's US IPs. Every
+Encar call (vehicle, spec/horsepower, accident record) goes through
+`utils.encar_get()`, which uses the `KR_PROXY_URL` proxy (bestproxy.com,
+`area-KR`) and retries once directly if the proxy itself fails, so a dead proxy
+can't stop quotes. Telegram, CBR, NBK, NBKR and the exchanges stay direct.
+
+#### The car_info database is optional
+
+`save_car_info()` logs each searched car to Postgres when `DATABASE_URL` is set.
+It is write-only and never blocks a quote: an unset or unreachable database is
+logged and skipped. (On 2026-12-02 a hardcoded, revoked DB login made every
+calculation fail - never put the connection outside `try` again.)
 
 **All rate tables are dated.** Review them when ЕЭК 107, ПП РФ 1638, the excise
 scale, or the recycling-fee coefficients change. Sources are cited in the module
@@ -214,7 +229,7 @@ def handle_callback_query(call):
 
 ### 3. Web Scraping (`get_car_info.py`)
 
-- **Selenium Driver**: Chrome WebDriver with proxy support
+- **Selenium Driver**: legacy Chrome WebDriver module (live Encar data comes from `api.encar.com` via `encar_get()`)
 - **Data Extraction**: Price, engine volume, manufacture date, car type
 - **Captcha Handling**: 2captcha integration (currently disabled)
 - **Data Validation**: Format conversion and cleaning
@@ -266,8 +281,9 @@ def handle_callback_query(call):
 
 ```bash
 BOT_TOKEN=your_telegram_bot_token
-CHROMEDRIVER_PATH_LOCAL=/path/to/chromedriver
-DATABASE_URL=postgresql://user:pass@host:port/db
+KR_PROXY_URL=http://user:pass@proxy.bestproxy.com:2312   # Korean proxy for Encar
+DATABASE_URL=postgresql://user:pass@host:port/db         # optional car_info log
+CHROMEDRIVER_PATH_LOCAL=/path/to/chromedriver            # legacy Selenium only
 ```
 
 ### Heroku Deployment

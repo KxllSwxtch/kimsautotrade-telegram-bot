@@ -25,6 +25,7 @@ from utils import (
     print_message,
     calculate_age,
     calculate_customs_fee_kg,
+    encar_get,
     get_car_power_from_encar,
     map_fuel_type_to_engine_code,
 )
@@ -34,7 +35,9 @@ from customs_ru import calculate_customs_ru
 load_dotenv()
 
 CHROMEDRIVER_PATH = os.getenv("CHROMEDRIVER_PATH_LOCAL")
-DATABASE_URL = "postgres://ud5v8u038bcsqc:p9ad496822274f376009067f9578c5acae5baf03a2a67c5fc69cf36982fc8bd3c@c9srcab37moub2.cluster-czrs8kj4isg7.us-east-1.rds.amazonaws.com:5432/dantc57en2dif2"
+# Необязательная БД для журнала запрошенных авто (только INSERT, бот её не читает).
+# Не задана или недоступна — расчёт всё равно выполняется (см. save_car_info).
+DATABASE_URL = os.getenv("DATABASE_URL")
 
 
 # Переменные
@@ -436,10 +439,43 @@ def send_error_message(message, error_text):
         )
 
 
+def save_car_info(car_id, date, engine_volume, price, car_type):
+    """
+    Записывает запрошенный автомобиль в журнал car_info.
+
+    Журнал вспомогательный: ошибка БД никогда не должна мешать расчёту. Раньше
+    подключение было вне try и отозванный логин БД ронял каждый расчёт.
+    """
+    if not DATABASE_URL:
+        print("DATABASE_URL не задан — сохранение в базу пропущено")
+        return
+
+    conn = None
+    try:
+        conn = psycopg2.connect(DATABASE_URL, sslmode="require", connect_timeout=5)
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO car_info (car_id, date, engine_volume, price, car_type)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (date, engine_volume, price) DO UPDATE
+                SET car_id = EXCLUDED.car_id, car_type = EXCLUDED.car_type
+                """,
+                (car_id, date, engine_volume, price, car_type),
+            )
+        conn.commit()
+        print("Автомобиль был сохранён в базе данных")
+    except psycopg2.Error as e:
+        # Без rollback: при оборванном соединении он сам бросит исключение,
+        # а close() без commit и так отменяет транзакцию.
+        print(f"Не удалось сохранить автомобиль в базу (расчёт продолжается): {e}")
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def get_car_info(url):
     global car_id_external, vehicle_no, vehicle_id
-
-    # driver = create_driver()
 
     car_id_match = re.findall(r"\d+", url)
     car_id = car_id_match[0]
@@ -454,7 +490,16 @@ def get_car_info(url):
         "Connection": "keep-alive",
     }
 
-    response = requests.get(url, headers=headers).json()
+    http_response = encar_get(url, headers)
+    http_response.raise_for_status()
+    try:
+        response = http_response.json()
+    except ValueError:
+        # Так выглядит блокировка по IP: Encar отдаёт HTML вместо JSON.
+        raise RuntimeError(
+            f"Encar вернул не JSON (HTTP {http_response.status_code}): "
+            f"{http_response.text[:120]!r}"
+        )
 
     # Получаем все необходимые данные по автомобилю
     car_price = str(response["advertisement"]["price"])
@@ -487,33 +532,13 @@ def get_car_info(url):
         f"ID: {car_id}\nType: {formatted_car_type}\nDate: {formatted_car_date}\nCar Engine Displacement: {car_engine_displacement}\nPrice: {car_price} KRW\nFuel: {fuel_type}"
     )
 
-    # Сохранение данных в базу
-    conn = psycopg2.connect(DATABASE_URL, sslmode="require")
-    cursor = conn.cursor()
-    try:
-        cursor.execute(
-            """
-            INSERT INTO car_info (car_id, date, engine_volume, price, car_type)
-            VALUES (%s, %s, %s, %s, %s)
-            ON CONFLICT (date, engine_volume, price) DO UPDATE 
-            SET car_id = EXCLUDED.car_id, car_type = EXCLUDED.car_type
-            """,
-            (
-                car_id,
-                formatted_car_date,
-                car_engine_displacement,
-                car_price,
-                formatted_car_type,
-            ),
-        )
-        conn.commit()
-        print("Автомобиль был сохранён в базе данных")
-    except psycopg2.Error as e:
-        print(f"Ошибка при сохранении в базу данных: {e}")
-        conn.rollback()
-    finally:
-        cursor.close()
-        conn.close()
+    save_car_info(
+        car_id,
+        formatted_car_date,
+        car_engine_displacement,
+        car_price,
+        formatted_car_type,
+    )
 
     return [
         formatted_car_date,
@@ -1278,7 +1303,8 @@ def get_insurance_total():
             "Connection": "keep-alive",
         }
 
-        response = requests.get(url, headers)
+        response = encar_get(url, headers)
+        response.raise_for_status()
         json_response = response.json()
 
         # Форматируем данные
