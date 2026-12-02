@@ -23,9 +23,10 @@ ENCAR_PROXY_CONNECT_TIMEOUT = 5
 
 def _is_encar_block_page(response):
     """Настоящие ответы API — JSON или пустой 404 (снятое объявление).
-    Блокировка по IP — HTML-страница или 403/429."""
+    Блокировка по IP — HTML-страница или 403/407/429 (407 без тела Encar отдаёт
+    Heroku напрямую — это и давало «Expecting value» в логах)."""
     content_type = response.headers.get("Content-Type", "")
-    return "text/html" in content_type or response.status_code in (403, 429)
+    return "text/html" in content_type or response.status_code in (403, 407, 429)
 
 
 def encar_get(url, headers, timeout=15):
